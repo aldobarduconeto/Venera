@@ -2,11 +2,13 @@ name: Build and publish release
 
 on:
   push:
+    branches:
+      - '**'
     tags:
       - 'v*'
-
-env:
-  APP_VERSION: '2.0.0'
+    paths:
+      - pubspec.yaml
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,27 +17,36 @@ jobs:
   validate:
     name: Validate release version
     runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release_tag: ${{ steps.version.outputs.release_tag }}
     steps:
       - uses: actions/checkout@v4
-      - name: Match tag to pubspec version
+      - name: Resolve release version
+        id: version
         shell: bash
         run: |
+          set -euo pipefail
           version="$(sed -n 's/^version: *//p' pubspec.yaml | head -n 1)"
           version="${version%%+*}"
-          tag_version="${GITHUB_REF_NAME#v}"
-          if [[ "$version" != "$APP_VERSION" ]]; then
-            echo "pubspec.yaml declares ${version}; this workflow is pinned to ${APP_VERSION}." >&2
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid application version in pubspec.yaml: ${version}" >&2
             exit 1
           fi
-          if [[ "$tag_version" != "$APP_VERSION" ]]; then
-            echo "Tag ${GITHUB_REF_NAME} does not match the pinned application version ${APP_VERSION}." >&2
+          release_tag="v${version}"
+          if [[ "$GITHUB_REF_TYPE" == 'tag' && "$GITHUB_REF_NAME" != "$release_tag" ]]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match pubspec.yaml version ${release_tag}." >&2
             exit 1
           fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${release_tag}" >> "$GITHUB_OUTPUT"
 
   android:
     name: Android APK
     runs-on: ubuntu-24.04
     needs: validate
+    env:
+      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -67,7 +78,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
+          version="$RELEASE_VERSION"
           mkdir -p dist
           apk="$(find build/app/outputs/flutter-apk -maxdepth 1 -name '*.apk' -print -quit)"
           test -n "$apk"
@@ -86,6 +97,8 @@ jobs:
     name: macOS DMG and unsigned iOS IPA
     runs-on: macos-15
     needs: validate
+    env:
+      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -100,7 +113,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
+          version="$RELEASE_VERSION"
           mkdir -p dist/dmg/Applications
           cp -R build/macos/Build/Products/Release/venera.app dist/dmg/
           ln -s /Applications dist/dmg/Applications
@@ -109,7 +122,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
+          version="$RELEASE_VERSION"
           flutter build ios --release --no-codesign
           mkdir -p build/ios/ipa/Payload dist
           cp -R build/ios/iphoneos/Runner.app build/ios/ipa/Payload/
@@ -124,6 +137,8 @@ jobs:
     name: Windows Inno Setup installer
     runs-on: windows-latest
     needs: validate
+    env:
+      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -146,6 +161,8 @@ jobs:
     name: Linux DEB
     runs-on: ubuntu-24.04
     needs: validate
+    env:
+      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -163,7 +180,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
+          version="$RELEASE_VERSION"
           root="$RUNNER_TEMP/venera-deb"
           bundle="build/linux/x64/release/bundle"
           mkdir -p "$root/DEBIAN" "$root/opt/venera" "$root/usr/bin" "$root/usr/share/applications" "$root/usr/share/icons/hicolor/256x256/apps" dist
@@ -201,10 +218,11 @@ jobs:
   publish:
     name: Publish GitHub Release
     runs-on: ubuntu-24.04
-    needs: [android, apple, windows, linux]
-    if: startsWith(github.ref, 'refs/tags/')
+    needs: [validate, android, apple, windows, linux]
     permissions:
       contents: write
+    env:
+      RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -215,8 +233,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$GITHUB_REF_NAME" release-assets/* --title "$GITHUB_REF_NAME" --generate-notes --repo "$GITHUB_REPOSITORY"
+            gh release create "$RELEASE_TAG" release-assets/* --title "$RELEASE_TAG" --generate-notes --target "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY"
           fi
