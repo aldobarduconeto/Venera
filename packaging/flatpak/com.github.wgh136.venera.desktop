@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Venera
+Comment=Cross-platform comic reader
+Exec=venera
+Icon=com.github.wgh136.venera
+Terminal=false
+Type=Application
+Categories=Graphics;Viewer;

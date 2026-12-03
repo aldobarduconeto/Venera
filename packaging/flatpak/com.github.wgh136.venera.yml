@@ -1,0 +1,27 @@
+app-id: com.github.wgh136.venera
+runtime: org.gnome.Platform
+runtime-version: '50'
+sdk: org.gnome.Sdk
+command: venera
+finish-args:
+  - --share=network
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri
+  - --filesystem=home
+modules:
+  - name: venera
+    buildsystem: simple
+    build-commands:
+      - install -D -m 755 venera /app/bin/venera
+      - cp -a lib /app/lib
+      - cp -a data /app/data
+      - install -D -m 644 com.github.wgh136.venera.desktop /app/share/applications/com.github.wgh136.venera.desktop
+      - install -D -m 644 app_icon.png /app/share/icons/hicolor/256x256/apps/com.github.wgh136.venera.png
+    sources:
+      - type: dir
+        path: ../../build/linux/x64/release/bundle
+      - type: file
+        path: com.github.wgh136.venera.desktop
+      - type: file
+        path: app_icon.png

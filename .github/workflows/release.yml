@@ -1,0 +1,222 @@
+name: Build and publish release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+env:
+  APP_VERSION: '2.0.0'
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate release version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Match tag to pubspec version
+        shell: bash
+        run: |
+          version="$(sed -n 's/^version: *//p' pubspec.yaml | head -n 1)"
+          version="${version%%+*}"
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [[ "$version" != "$APP_VERSION" ]]; then
+            echo "pubspec.yaml declares ${version}; this workflow is pinned to ${APP_VERSION}." >&2
+            exit 1
+          fi
+          if [[ "$tag_version" != "$APP_VERSION" ]]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match the pinned application version ${APP_VERSION}." >&2
+            exit 1
+          fi
+
+  android:
+    name: Android APK
+    runs-on: ubuntu-24.04
+    needs: validate
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.0'
+          cache: true
+      - name: Configure Android release signing
+        env:
+          ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          ANDROID_KEY_PROPERTIES: ${{ secrets.ANDROID_KEY_PROPERTIES }}
+        shell: bash
+        run: |
+          if [[ -n "$ANDROID_KEYSTORE" && -n "$ANDROID_KEY_PROPERTIES" ]]; then
+            printf '%s' "$ANDROID_KEYSTORE" | base64 --decode > android/keystore.jks
+            printf '%s\n' "$ANDROID_KEY_PROPERTIES" > android/key.properties
+            echo "ANDROID_RELEASE_SIGNING=true" >> "$GITHUB_ENV"
+          else
+            echo "No Android signing secrets found; this release will contain a preview APK signed with the runner debug key."
+            echo "ANDROID_RELEASE_SIGNING=false" >> "$GITHUB_ENV"
+          fi
+      - run: flutter pub get
+      - run: flutter build apk --release
+      - name: Name APK artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+          apk="$(find build/app/outputs/flutter-apk -maxdepth 1 -name '*.apk' -print -quit)"
+          test -n "$apk"
+          if [[ "$ANDROID_RELEASE_SIGNING" == 'true' ]]; then
+            cp "$apk" "dist/Venera-${version}-android.apk"
+          else
+            cp "$apk" "dist/Venera-${version}-android-preview-debug-key.apk"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: dist/*.apk
+          if-no-files-found: error
+
+  apple:
+    name: macOS DMG and unsigned iOS IPA
+    runs-on: macos-15
+    needs: validate
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.0'
+          cache: true
+      - run: flutter pub get
+      - name: Build macOS app
+        run: flutter build macos --release
+      - name: Package DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p dist/dmg/Applications
+          cp -R build/macos/Build/Products/Release/venera.app dist/dmg/
+          ln -s /Applications dist/dmg/Applications
+          hdiutil create -volname "Venera ${version}" -srcfolder dist/dmg -ov -format UDZO "dist/Venera-${version}-macos.dmg"
+      - name: Build and package unsigned iOS IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          flutter build ios --release --no-codesign
+          mkdir -p build/ios/ipa/Payload dist
+          cp -R build/ios/iphoneos/Runner.app build/ios/ipa/Payload/
+          (cd build/ios/ipa && /usr/bin/zip -qr "$GITHUB_WORKSPACE/dist/Venera-${version}-ios-unsigned.ipa" Payload)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-apple
+          path: dist/*
+          if-no-files-found: error
+
+  windows:
+    name: Windows Inno Setup installer
+    runs-on: windows-latest
+    needs: validate
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.0'
+          cache: true
+      - name: Install Inno Setup 6
+        run: choco install innosetup --no-progress -y
+      - run: flutter pub get
+      - name: Build Windows installer
+        run: python windows/build.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: build/windows/Venera-*-windows-installer.exe
+          if-no-files-found: error
+
+  linux:
+    name: Linux DEB
+    runs-on: ubuntu-24.04
+    needs: validate
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.0'
+          cache: true
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake dpkg-dev libgtk-3-dev libwebkit2gtk-4.1-dev ninja-build pkg-config
+      - run: flutter pub get
+      - run: flutter build linux --release
+      - name: Build Debian package
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          root="$RUNNER_TEMP/venera-deb"
+          bundle="build/linux/x64/release/bundle"
+          mkdir -p "$root/DEBIAN" "$root/opt/venera" "$root/usr/bin" "$root/usr/share/applications" "$root/usr/share/icons/hicolor/256x256/apps" dist
+          cp -a "$bundle/." "$root/opt/venera/"
+          ln -s /opt/venera/venera "$root/usr/bin/venera"
+          cat > "$root/DEBIAN/control" <<EOF
+          Package: venera
+          Version: ${version}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Depends: libc6, libgtk-3-0, libwebkit2gtk-4.1-0
+          Maintainer: Venera contributors
+          Description: Cross-platform comic reader
+           Read local comics and supported online sources.
+          EOF
+          cat > "$root/usr/share/applications/com.github.wgh136.venera.desktop" <<'EOF'
+          [Desktop Entry]
+          Name=Venera
+          Comment=Cross-platform comic reader
+          Exec=venera
+          Icon=com.github.wgh136.venera
+          Terminal=false
+          Type=Application
+          Categories=Graphics;Viewer;
+          EOF
+          install -m 644 assets/app_icon.png "$root/usr/share/icons/hicolor/256x256/apps/com.github.wgh136.venera.png"
+          dpkg-deb --build --root-owner-group "$root" "dist/Venera-${version}-linux-amd64.deb"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/*.deb
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-24.04
+    needs: [android, apple, windows, linux]
+    if: startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+      - name: Create release and attach installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$GITHUB_REF_NAME" release-assets/* --title "$GITHUB_REF_NAME" --generate-notes --repo "$GITHUB_REPOSITORY"
+          fi
