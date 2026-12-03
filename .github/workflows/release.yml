@@ -139,9 +139,12 @@ jobs:
     needs: validate
     env:
       RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-      PUB_CACHE: ${{ runner.temp }}\pub-cache
     steps:
       - uses: actions/checkout@v4
+      - name: Set Pub cache directory
+        shell: pwsh
+        run: |
+          "PUB_CACHE=$env:RUNNER_TEMP\pub-cache" >> $env:GITHUB_ENV
       - uses: actions-rust-lang/setup-rust-toolchain@v1
       - uses: subosito/flutter-action@v2
         with:
