@@ -1,14 +1,13 @@
+import CFNetwork
 import Flutter
+import Foundation
 import UIKit
 import UniformTypeIdentifiers
-import Foundation // 添加此行
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, UIDocumentPickerDelegate {
-  var flutterResult: FlutterResult?
-  var directoryPath: URL!
-
-  // 定义插件通道名称
+  private var pendingDirectoryResult: FlutterResult?
+  private var securityScopedURLs: [String: [URL]] = [:]
 
   override func application(
     _ application: UIApplication,
@@ -16,75 +15,99 @@ import Foundation // 添加此行
   ) -> Bool {
     GeneratedPluginRegistrant.register(with: self)
 
-    guard let controller = window?.rootViewController as? FlutterViewController else {
-          fatalError("rootViewController is not of type FlutterViewController")
-    }
-
-    let methodChannel = FlutterMethodChannel(name: "venera/method_channel", binaryMessenger: controller.binaryMessenger)
-    methodChannel.setMethodCallHandler { (call, result) in
-      if call.method == "getProxy" {
-        if let proxySettings = CFNetworkCopySystemProxySettings()?.takeUnretainedValue() as NSDictionary?,
-          let dict = proxySettings.object(forKey: kCFNetworkProxiesHTTPProxy) as? NSDictionary,
-          let host = dict.object(forKey: kCFNetworkProxiesHTTPProxy) as? String,
-          let port = dict.object(forKey: kCFNetworkProxiesHTTPPort) as? Int {
-          let proxyConfig = "\(host):\(port)"
-          result(proxyConfig)
-        } else {
-          result("")
+    if let controller = window?.rootViewController as? FlutterViewController {
+      let channel = FlutterMethodChannel(
+        name: "venera/method_channel",
+        binaryMessenger: controller.binaryMessenger
+      )
+      channel.setMethodCallHandler { [weak self] call, result in
+        guard let self else { result(FlutterError(code: "UNAVAILABLE", message: "App delegate unavailable", details: nil)); return }
+        switch call.method {
+        case "getProxy":
+          result(Self.systemProxyAddress())
+        case "setScreenOn":
+          UIApplication.shared.isIdleTimerDisabled = (call.arguments as? Bool) ?? false
+          result(nil)
+        case "getDirectoryPath", "selectDirectory":
+          self.presentDirectoryPicker(result: result)
+        case "stopAccessingSecurityScopedResource":
+          self.stopAccessingDirectory(path: call.arguments as? String)
+          result(nil)
+        default:
+          result(FlutterMethodNotImplemented)
         }
-      } else if call.method == "setScreenOn" {
-        if let arguments = call.arguments as? Bool {
-          let screenOn = arguments
-          UIApplication.shared.isIdleTimerDisabled = screenOn
-        }
-        result(nil)
-      } else if call.method == "getDirectoryPath" {
-        self.flutterResult = result
-        self.getDirectoryPath()
-      } else if call.method == "stopAccessingSecurityScopedResource" {
-        self.directoryPath?.stopAccessingSecurityScopedResource()
-        self.directoryPath = nil
-        result(nil)
-      } else if call.method == "selectDirectory" {
-        self.flutterResult = result
-        self.getDirectoryPath()
-      } else {
-        result(FlutterMethodNotImplemented)
       }
     }
-
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
-  func getDirectoryPath() {
-    let documentPicker = UIDocumentPickerViewController(forOpeningContentTypes: [UTType.folder], asCopy: false)
-    documentPicker.delegate = self
-    documentPicker.allowsMultipleSelection = false
-    documentPicker.directoryURL = nil
-    documentPicker.modalPresentationStyle = .formSheet
+  private static func systemProxyAddress() -> String {
+    guard let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else { return "" }
+    let candidates: [(String, String, String)] = [
+      (kCFNetworkProxiesHTTPEnable as String, kCFNetworkProxiesHTTPProxy as String, kCFNetworkProxiesHTTPPort as String),
+      (kCFNetworkProxiesHTTPSEnable as String, kCFNetworkProxiesHTTPSProxy as String, kCFNetworkProxiesHTTPSPort as String),
+      (kCFNetworkProxiesSOCKSEnable as String, kCFNetworkProxiesSOCKSProxy as String, kCFNetworkProxiesSOCKSPort as String),
+    ]
+    for (enabledKey, hostKey, portKey) in candidates {
+      guard (settings[enabledKey] as? NSNumber)?.boolValue == true,
+            let host = settings[hostKey] as? String,
+            let port = settings[portKey] as? NSNumber,
+            !host.isEmpty,
+            port.intValue > 0,
+            port.intValue <= 65535 else { continue }
+      let formattedHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+      return "\(formattedHost):\(port.intValue)"
+    }
+    return ""
+  }
 
-    if let rootViewController = window?.rootViewController {
-      rootViewController.present(documentPicker, animated: true, completion: nil)
+  private func presentDirectoryPicker(result: @escaping FlutterResult) {
+    guard pendingDirectoryResult == nil else {
+      result(FlutterError(code: "PICKER_BUSY", message: "A directory picker is already open", details: nil))
+      return
+    }
+    guard let presenter = window?.rootViewController else {
+      result(FlutterError(code: "NO_PRESENTER", message: "Could not present the directory picker", details: nil))
+      return
+    }
+    pendingDirectoryResult = result
+    let picker = UIDocumentPickerViewController(forOpeningContentTypes: [UTType.folder], asCopy: false)
+    picker.delegate = self
+    picker.allowsMultipleSelection = false
+    picker.modalPresentationStyle = .formSheet
+    presenter.present(picker, animated: true)
+  }
+
+  private func finishDirectoryPicker(_ value: Any?) {
+    let callback = pendingDirectoryResult
+    pendingDirectoryResult = nil
+    callback?(value)
+  }
+
+  private func stopAccessingDirectory(path: String?) {
+    guard let path, var urls = securityScopedURLs[path], let url = urls.popLast() else { return }
+    url.stopAccessingSecurityScopedResource()
+    if urls.isEmpty {
+      securityScopedURLs.removeValue(forKey: path)
+    } else {
+      securityScopedURLs[path] = urls
     }
   }
 
   func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-    self.directoryPath = urls.first
-    if self.directoryPath == nil {
-      flutterResult?(nil)
+    guard let url = urls.first, url.startAccessingSecurityScopedResource() else {
+      finishDirectoryPicker(nil)
       return
     }
-
-    let success = self.directoryPath.startAccessingSecurityScopedResource()
-
-    if success {
-      flutterResult?(self.directoryPath.path)
-    } else {
-      flutterResult?(nil)
+    guard pendingDirectoryResult != nil else {
+      url.stopAccessingSecurityScopedResource()
+      return
     }
+    securityScopedURLs[url.path, default: []].append(url)
+    finishDirectoryPicker(url.path)
   }
 
   func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-    flutterResult?(nil)
+    finishDirectoryPicker(nil)
   }
 }

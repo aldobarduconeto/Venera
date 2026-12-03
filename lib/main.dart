@@ -420,6 +420,8 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
                   ),
                 );
               }
+              // This bridge is intentionally used to migrate legacy package widgets.
+              // ignore: deprecated_member_use
               return MaterialUiCompatibilityBridge(
                 child: _SystemUiProvider(
                   Material(

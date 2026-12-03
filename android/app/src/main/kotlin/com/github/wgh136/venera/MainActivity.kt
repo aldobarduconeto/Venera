@@ -5,6 +5,8 @@ import android.app.Activity
 import android.content.ContentResolver
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Proxy
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -31,18 +33,23 @@ import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugins.GeneratedPluginRegistrant
 import java.io.File
 import java.io.FileOutputStream
+import java.net.InetSocketAddress
+import java.net.ProxySelector
+import java.net.URI
 import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : FlutterFragmentActivity() {
-    var volumeListen = VolumeListen()
-    var listening = false
+    private val volumeListen = VolumeListen()
+    private var listening = false
 
     private val storageRequestCode = 0x10
-    private var storagePermissionRequest: ((Boolean) -> Unit)? = null
+    private val storagePermissionRequests = mutableListOf<(Boolean) -> Unit>()
+    private var storagePermissionRequestPending = false
 
     private val nextLocalRequestCode = AtomicInteger()
 
     private val sharedTexts = ArrayList<String>()
+    private val maxQueuedSharedTexts = 32
 
     private var textShareHandler: ((String) -> Unit)? = null
 
@@ -60,6 +67,7 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         if (intent.action == Intent.ACTION_SEND) {
             if (intent.type == "text/plain") {
                 val text = intent.getStringExtra(Intent.EXTRA_TEXT)
@@ -73,6 +81,9 @@ class MainActivity : FlutterFragmentActivity() {
         if (textShareHandler != null) {
             textShareHandler?.invoke(text)
         } else {
+            if (sharedTexts.size >= maxQueuedSharedTexts) {
+                sharedTexts.removeAt(0)
+            }
             sharedTexts.add(text)
         }
     }
@@ -99,8 +110,15 @@ class MainActivity : FlutterFragmentActivity() {
             lifecycle.removeObserver(observer)
             callback.onActivityResult(it)
         }
-        launcher = registry.register(key, contract, newCallback)
-        launcher.launch(input)
+        try {
+            val registeredLauncher = registry.register(key, contract, newCallback)
+            launcher = registeredLauncher
+            registeredLauncher.launch(input)
+        } catch (error: Exception) {
+            launcher?.unregister()
+            lifecycle.removeObserver(observer)
+            throw error
+        }
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -168,8 +186,12 @@ class MainActivity : FlutterFragmentActivity() {
 
         val selectFileChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "venera/select_file")
         selectFileChannel.setMethodCallHandler { req, res ->
-            val mimeType = req.arguments<String>()
-            openFile(res, mimeType!!)
+            val mimeType = req.arguments as? String
+            if (req.method != "selectFile" || mimeType.isNullOrBlank()) {
+                res.error("INVALID_ARGUMENTS", "A MIME type is required", null)
+            } else {
+                openFile(res, mimeType)
+            }
         }
 
         val shareTextChannel = EventChannel(flutterEngine.dartExecutor.binaryMessenger, "venera/text_share")
@@ -194,13 +216,25 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     private fun getProxy(): String {
-        val host = System.getProperty("http.proxyHost")
-        val port = System.getProperty("http.proxyPort")
-        return if (host != null && port != null) {
-            "$host:$port"
+        val address = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val proxyInfo = getSystemService(ConnectivityManager::class.java)?.defaultProxy
+                ?: return "No Proxy"
+            val proxyHost = proxyInfo.host
+            if (proxyInfo.pacFileUrl != Uri.EMPTY || proxyHost.isNullOrBlank() || proxyInfo.port !in 1..65535) {
+                return "No Proxy"
+            }
+            InetSocketAddress.createUnresolved(proxyHost, proxyInfo.port)
         } else {
-            "No Proxy"
+            val selectedProxy = runCatching {
+                ProxySelector.getDefault()?.select(URI("https://example.com"))
+                    ?.firstOrNull { it.type() != Proxy.Type.DIRECT }
+            }.getOrNull() ?: return "No Proxy"
+            selectedProxy.address() as? InetSocketAddress ?: return "No Proxy"
         }
+        val host = address.hostString.let {
+            if (it.contains(":") && !it.startsWith("[")) "[$it]" else it
+        }
+        return "$host:${address.port}"
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -252,7 +286,9 @@ class MainActivity : FlutterFragmentActivity() {
         val resolver = contentResolver
         Thread({
             try {
-                copyDirectory(resolver, uri, selectedDirectory)
+                val source = DocumentFile.fromTreeUri(this, uri)
+                    ?: throw IllegalArgumentException("Could not open the selected directory")
+                copyDirectory(resolver, source, selectedDirectory)
                 runOnUiThread { result.success(selectedDirectory.absolutePath) }
             }
             catch (e: Exception) {
@@ -263,18 +299,19 @@ class MainActivity : FlutterFragmentActivity() {
 
     }
 
-    private fun copyDirectory(resolver: ContentResolver, srcUri: Uri, destDir: File) {
-        val src = DocumentFile.fromTreeUri(this, srcUri)
-            ?: throw IllegalArgumentException("Could not open the selected directory")
+    private fun copyDirectory(resolver: ContentResolver, src: DocumentFile, destDir: File) {
         for (file in src.listFiles()) {
             val name = file.name
                 ?: throw IllegalArgumentException("A selected item has no file name")
+            if (name == "." || name == ".." || name.contains(File.separator)) {
+                throw IllegalArgumentException("A selected item has an invalid file name")
+            }
             if (file.isDirectory) {
                 val newDir = File(destDir, name)
                 if (!newDir.mkdir() && !newDir.isDirectory) {
                     throw IllegalStateException("Could not create directory: $name")
                 }
-                copyDirectory(resolver, file.uri, newDir)
+                copyDirectory(resolver, file, newDir)
             } else {
                 val newFile = File(destDir, name)
                 val input = resolver.openInputStream(file.uri)
@@ -303,19 +340,16 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     private fun requestStoragePermission(result: (Boolean) -> Unit) {
+        if (hasStoragePermission()) {
+            result(true)
+            return
+        }
+        storagePermissionRequests.add(result)
+        if (storagePermissionRequestPending) return
+        storagePermissionRequestPending = true
+
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            val readPermission = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.READ_EXTERNAL_STORAGE
-            ) == PackageManager.PERMISSION_GRANTED
-
-            val writePermission = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.WRITE_EXTERNAL_STORAGE
-            ) == PackageManager.PERMISSION_GRANTED
-
-            if (!readPermission || !writePermission) {
-                storagePermissionRequest = result
+            try {
                 ActivityCompat.requestPermissions(
                     this,
                     arrayOf(
@@ -324,25 +358,28 @@ class MainActivity : FlutterFragmentActivity() {
                     ),
                     storageRequestCode
                 )
-            } else {
-                result(true)
+            } catch (_: Exception) {
+                finishStoragePermissionRequest(false)
             }
         } else {
-            if (!Environment.isExternalStorageManager()) {
-                try {
-                    val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
-                    intent.addCategory("android.intent.category.DEFAULT")
-                    intent.data = Uri.parse("package:$packageName")
-                    startContractForResult(ActivityResultContracts.StartActivityForResult(), intent){ _ ->
-                        result(Environment.isExternalStorageManager())
-                    }
-                } catch (e: Exception) {
-                    result(false)
+            try {
+                val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
+                intent.addCategory("android.intent.category.DEFAULT")
+                intent.data = Uri.parse("package:$packageName")
+                startContractForResult(ActivityResultContracts.StartActivityForResult(), intent) { _ ->
+                    finishStoragePermissionRequest(Environment.isExternalStorageManager())
                 }
-            } else {
-                result(true)
+            } catch (_: Exception) {
+                finishStoragePermissionRequest(false)
             }
         }
+    }
+
+    private fun finishStoragePermissionRequest(granted: Boolean) {
+        storagePermissionRequestPending = false
+        val callbacks = storagePermissionRequests.toList()
+        storagePermissionRequests.clear()
+        callbacks.forEach { it(granted) }
     }
 
     override fun onRequestPermissionsResult(
@@ -352,10 +389,9 @@ class MainActivity : FlutterFragmentActivity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == storageRequestCode) {
-            storagePermissionRequest?.invoke(grantResults.all {
+            finishStoragePermissionRequest(grantResults.isNotEmpty() && grantResults.all {
                 it == PackageManager.PERMISSION_GRANTED
             })
-            storagePermissionRequest = null
         }
     }
 
@@ -404,9 +440,11 @@ class MainActivity : FlutterFragmentActivity() {
             Log.i("Venera", "copy file ($fileName) to ${tmp.absolutePath}")
             Thread({
                 try {
-                    contentResolver.openInputStream(uri)?.use { input ->
+                    val input = contentResolver.openInputStream(uri)
+                        ?: throw IllegalStateException("Could not read selected file")
+                    input.use {
                         FileOutputStream(tmp).use { output ->
-                            input.copyTo(output, bufferSize = DEFAULT_BUFFER_SIZE)
+                            it.copyTo(output, bufferSize = DEFAULT_BUFFER_SIZE)
                             output.flush()
                         }
                     }

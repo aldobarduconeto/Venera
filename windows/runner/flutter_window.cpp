@@ -12,40 +12,60 @@
 #include "flutter/generated_plugin_registrant.h"
 #include <thread>
 #include <limits>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <vector>
+#include <cwchar>
 
 #define _CRT_SECURE_NO_WARNINGS
 
-std::unique_ptr<flutter::EventSink<flutter::EncodableValue>>&& mouseEvents = nullptr;
+std::unique_ptr<flutter::EventSink<flutter::EncodableValue>> mouseEvents;
 
 std::atomic<bool> mainThreadAlive(true);
 std::atomic<std::chrono::steady_clock::time_point> lastHeartbeat(std::chrono::steady_clock::now());
-std::thread* monitorThread = nullptr;
+std::thread monitorThread;
 
-char* wideCharToMultiByte(wchar_t* pWCStrKey)
-{
-    size_t pSize = WideCharToMultiByte(CP_OEMCP, 0, pWCStrKey, wcslen(pWCStrKey), NULL, 0, NULL, NULL);
-    char* pCStrKey = new char[pSize + 1];
-    WideCharToMultiByte(CP_OEMCP, 0, pWCStrKey, wcslen(pWCStrKey), pCStrKey, pSize, NULL, NULL);
-    pCStrKey[pSize] = '\0';
-    GlobalFree(pWCStrKey);
-    return pCStrKey;
+std::string wideToUtf8(const wchar_t* value) {
+    if (value == nullptr) return {};
+    const size_t wideLength = wcslen(value);
+    if (wideLength > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        return {};
+    }
+    const int wideLengthInt = static_cast<int>(wideLength);
+    const int outputLength = WideCharToMultiByte(
+        CP_UTF8, WC_ERR_INVALID_CHARS, value, wideLengthInt, nullptr, 0, nullptr, nullptr);
+    if (outputLength <= 0) {
+        return {};
+    }
+    std::string converted(static_cast<size_t>(outputLength), '\0');
+    const int convertedLength = WideCharToMultiByte(
+        CP_UTF8, WC_ERR_INVALID_CHARS, value, wideLengthInt, converted.data(), outputLength, nullptr, nullptr);
+    if (convertedLength != outputLength) {
+        return {};
+    }
+    return converted;
 }
 
-char* getProxy() {
+std::string getProxy() {
     _WINHTTP_CURRENT_USER_IE_PROXY_CONFIG net{};
     if (!WinHttpGetIEProxyConfigForCurrentUser(&net)) {
-        return nullptr;
+        return "No Proxy";
     }
-    if (net.lpszProxy == nullptr) {
-        GlobalFree(net.lpszAutoConfigUrl);
-        GlobalFree(net.lpszProxyBypass);
-        return nullptr;
+
+    std::wstring proxy;
+    // Avoid synchronous PAC evaluation here because this channel runs on the UI thread.
+    if (net.lpszProxy != nullptr && net.lpszProxy[0] != L'\0') {
+        proxy = net.lpszProxy;
     }
-    else {
-        GlobalFree(net.lpszAutoConfigUrl);
-        GlobalFree(net.lpszProxyBypass);
-        return wideCharToMultiByte(net.lpszProxy);
-    }
+
+    if (net.lpszProxy != nullptr) GlobalFree(net.lpszProxy);
+    if (net.lpszAutoConfigUrl != nullptr) GlobalFree(net.lpszAutoConfigUrl);
+    if (net.lpszProxyBypass != nullptr) GlobalFree(net.lpszProxyBypass);
+    const auto converted = wideToUtf8(proxy.c_str());
+    return converted.empty() ? "No Proxy" : converted;
 }
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -93,21 +113,15 @@ bool FlutterWindow::OnCreate() {
   channel.SetMethodCallHandler(
     [](const flutter::MethodCall<>& call,const std::unique_ptr<flutter::MethodResult<>>& result) {
       if(call.method_name() == "getProxy"){
-        const auto res = getProxy();
-        if (res != nullptr){
-          std::string s = res;
-          result->Success(s);
-          }
-        else
-          result->Success(flutter::EncodableValue("No Proxy"));
-        delete[] res;
+        result->Success(getProxy());
         return;
       }
 #ifdef NDEBUG
       else if (call.method_name() == "heartBeat") {
 
-          if (monitorThread == nullptr) {
-              monitorThread = new std::thread{ monitorUIThread };
+          if (!monitorThread.joinable()) {
+              mainThreadAlive = true;
+              monitorThread = std::thread{ monitorUIThread };
           }
           lastHeartbeat = std::chrono::steady_clock::now();
           result->Success();
@@ -151,7 +165,7 @@ bool FlutterWindow::OnCreate() {
               result->Error("INVALID_ARGUMENTS", "Expected an image map", nullptr);
               return;
           }
-          flutter::EncodableMap arguments = std::get<flutter::EncodableMap>(*call.arguments());
+          const auto& arguments = std::get<flutter::EncodableMap>(*call.arguments());
           auto width_value = arguments.find(flutter::EncodableValue("width"));
           auto height_value = arguments.find(flutter::EncodableValue("height"));
           auto data_value = arguments.find(flutter::EncodableValue("data"));
@@ -187,16 +201,26 @@ bool FlutterWindow::OnCreate() {
               data[i * 4 + 2] = temp;
           }
           
-          auto bitmap = CreateBitmap((int)width, (int)height, 1, 32, data.data());
+          HBITMAP bitmap = CreateBitmap(
+              static_cast<int>(width),
+              static_cast<int>(height),
+              1,
+              32,
+              data.data());
 
           if (!bitmap) {
-              result->Error("0", "Invalid Image Data");
+              result->Error("INVALID_IMAGE", "Could not create clipboard bitmap", nullptr);
               return;
           }
 
           if (OpenClipboard(NULL))
           {
-              EmptyClipboard();
+              if (!EmptyClipboard()) {
+                  CloseClipboard();
+                  DeleteObject(bitmap);
+                  result->Error("CLIPBOARD_ERROR", "Could not clear clipboard", nullptr);
+                  return;
+              }
               if (SetClipboardData(CF_BITMAP, bitmap) == nullptr) {
                   CloseClipboard();
                   DeleteObject(bitmap);
@@ -236,9 +260,9 @@ void FlutterWindow::OnDestroy() {
   }
 
   Win32Window::OnDestroy();
-  if (monitorThread != nullptr) {
+  if (monitorThread.joinable()) {
       mainThreadAlive = false;
-      monitorThread->join();
+      monitorThread.join();
   }
 }
 
@@ -275,7 +299,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
 
     switch (message) {
       case WM_FONTCHANGE:
-          flutter_controller_->engine()->ReloadSystemFonts();
+          if (flutter_controller_ && flutter_controller_->engine()) {
+              flutter_controller_->engine()->ReloadSystemFonts();
+          }
           break;
     }
 

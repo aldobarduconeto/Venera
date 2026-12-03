@@ -15,7 +15,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   // Initialize COM, so that it is available for use in the library and/or
   // plugins.
-  ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  const HRESULT com_result = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  const bool should_uninitialize_com = SUCCEEDED(com_result);
+  if (FAILED(com_result) && com_result != RPC_E_CHANGED_MODE) {
+    return EXIT_FAILURE;
+  }
 
   flutter::DartProject project(L"data");
 
@@ -28,16 +32,24 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   Win32Window::Point origin(10, 10);
   Win32Window::Size size(1280, 720);
   if (!window.Create(L"venera", origin, size)) {
-    return EXIT_FAILURE;
+    const bool another_instance_is_running =
+        ::FindWindow(L"FLUTTER_RUNNER_WIN32_WINDOW", L"venera") != nullptr;
+    if (should_uninitialize_com) {
+      ::CoUninitialize();
+    }
+    return another_instance_is_running ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   window.SetQuitOnClose(true);
 
   ::MSG msg;
-  while (::GetMessage(&msg, nullptr, 0, 0)) {
+  BOOL message_result;
+  while ((message_result = ::GetMessage(&msg, nullptr, 0, 0)) > 0) {
     ::TranslateMessage(&msg);
     ::DispatchMessage(&msg);
   }
 
-  ::CoUninitialize();
-  return EXIT_SUCCESS;
+  if (should_uninitialize_com) {
+    ::CoUninitialize();
+  }
+  return message_result == -1 ? EXIT_FAILURE : EXIT_SUCCESS;
 }

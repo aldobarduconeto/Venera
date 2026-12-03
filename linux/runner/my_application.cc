@@ -6,6 +6,9 @@
 #endif
 
 #include <iostream>
+#include <cstdint>
+#include <cstring>
+#include <limits>
 
 #include "flutter/generated_plugin_registrant.h"
 
@@ -24,6 +27,10 @@ static void first_frame_cb(MyApplication* self, FlView* view) {
 static void handle_clipboard_call(FlMethodChannel* channel, FlMethodCall* call, gpointer user_data) {
   if (strcmp(fl_method_call_get_name(call), "writeImageToClipboard") == 0) {
     const auto args = fl_method_call_get_args(call);
+    if (args == nullptr || fl_value_get_type(args) != FL_VALUE_TYPE_MAP) {
+      fl_method_call_respond_error(call, "INVALID_ARGUMENTS", "Expected an image map", nullptr, nullptr);
+      return;
+    }
     FlValue* width_key = fl_value_new_string("width");
     FlValue* height_key = fl_value_new_string("height");
     FlValue* data_key = fl_value_new_string("data");
@@ -42,7 +49,10 @@ static void handle_clipboard_call(FlMethodChannel* channel, FlMethodCall* call, 
     }
     const auto width = fl_value_get_int(width_value);
     const auto height = fl_value_get_int(height_value);
-    if (width <= 0 || height <= 0 || width > G_MAXINT || height > G_MAXINT) {
+    if (width <= 0 || height <= 0 ||
+        width > G_MAXINT / 4 || height > G_MAXINT ||
+        static_cast<guint64>(width) * static_cast<guint64>(height) >
+            static_cast<guint64>(G_MAXSIZE) / 4) {
       fl_method_call_respond_error(call, "INVALID_IMAGE", "Image dimensions must be positive", nullptr, nullptr);
       return;
     }
@@ -56,7 +66,12 @@ static void handle_clipboard_call(FlMethodChannel* channel, FlMethodCall* call, 
     GBytes* bytes = g_bytes_new(data, expected_length);
 
     GdkDisplay* display = gdk_display_get_default();
-    GtkClipboard* clipboard = gtk_clipboard_get_default(display);
+    GtkClipboard* clipboard = display == nullptr ? nullptr : gtk_clipboard_get_default(display);
+    if (clipboard == nullptr) {
+      g_bytes_unref(bytes);
+      fl_method_call_respond_error(call, "CLIPBOARD_ERROR", "Clipboard is unavailable", nullptr, nullptr);
+      return;
+    }
     GdkPixbuf* pixbuf = gdk_pixbuf_new_from_bytes(
       bytes,
       GDK_COLORSPACE_RGB,

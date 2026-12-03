@@ -19,10 +19,14 @@ Future<String?> getProxy() async {
 }
 
 Future<String?> _getProxy() async {
-  if ((appdata.settings['proxy'] as String).removeAllBlank == "direct") {
+  final configuredProxy = appdata.settings['proxy'];
+  if (configuredProxy is! String ||
+      configuredProxy.removeAllBlank == "direct") {
     return null;
   }
-  if (appdata.settings['proxy'] != "system") return appdata.settings['proxy'];
+  if (configuredProxy != "system") {
+    return configuredProxy.trim().isEmpty ? null : configuredProxy;
+  }
 
   String res;
   if (!App.isLinux) {
@@ -37,24 +41,42 @@ Future<String?> _getProxy() async {
   }
   if (res == "No Proxy") return null;
 
-  if (res.contains(";")) {
-    var proxies = res.split(";");
-    for (String proxy in proxies) {
-      proxy = proxy.removeAllBlank;
-      if (proxy.startsWith('https=')) {
-        return proxy.substring(6);
-      }
-    }
-  }
-
-  final RegExp regex = RegExp(
-    r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}:\d+$',
-    caseSensitive: false,
-    multiLine: false,
+  final candidates = res.split(';').map((value) => value.trim()).toList();
+  final preferred = candidates.firstWhere(
+    (value) => value.toLowerCase().startsWith('https='),
+    orElse: () => candidates.firstWhere(
+      (value) => value.toLowerCase().startsWith('http='),
+      orElse: () => candidates.first,
+    ),
   );
-  if (!regex.hasMatch(res)) {
+  var address = preferred;
+  final equalsIndex = address.indexOf('=');
+  if (equalsIndex >= 0) address = address.substring(equalsIndex + 1).trim();
+  if (address.toUpperCase().startsWith('PROXY ')) {
+    address = address.substring(6).trim();
+  }
+  final uri = Uri.tryParse(
+    address.contains('://') ? address : 'http://$address',
+  );
+  if (uri == null ||
+      !const {
+        'http',
+        'https',
+        'socks',
+        'socks4',
+        'socks5',
+      }.contains(uri.scheme) ||
+      uri.host.isEmpty ||
+      !uri.hasPort) {
     return null;
   }
-
-  return res;
+  final int port;
+  try {
+    port = uri.port;
+  } on FormatException {
+    return null;
+  }
+  if (port < 1 || port > 65535) return null;
+  final host = uri.host.contains(':') ? '[${uri.host}]' : uri.host;
+  return '$host:$port';
 }

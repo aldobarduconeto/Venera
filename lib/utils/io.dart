@@ -215,7 +215,7 @@ class DirectoryPicker {
       Directory(path).deleteIgnoreError();
     }
     if (App.isIOS || App.isMacOS) {
-      _methodChannel.invokeMethod("stopAccessingSecurityScopedResource");
+      _methodChannel.invokeMethod("stopAccessingSecurityScopedResource", path);
     }
   });
 
