@@ -2,11 +2,15 @@
 ; SEE THE DOCUMENTATION FOR DETAILS ON CREATING INNO SETUP SCRIPT FILES!
 
 #define MyAppName "Venera"
-#define MyAppVersion "{{version}}"
+#ifndef MyAppVersion
+#define MyAppVersion "2.0.0"
+#endif
 #define MyAppPublisher "Venera"
 #define MyAppURL "https://github.com/aldobarduconeto/Venera"
 #define MyAppExeName "venera.exe"
-#define RootPath "{{root_path}}"
+#ifndef RootPath
+#define RootPath "."
+#endif
 
 [Setup]
 ; NOTE: The value of AppId uniquely identifies this application. Do not use the same AppId value in installers for other applications.

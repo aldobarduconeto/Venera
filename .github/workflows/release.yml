@@ -135,10 +135,11 @@ jobs:
 
   windows:
     name: Windows Inno Setup installer
-    runs-on: windows-latest
+    runs-on: windows-2022
     needs: validate
     env:
       RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+      PUB_CACHE: ${{ runner.temp }}\pub-cache
     steps:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -149,8 +150,19 @@ jobs:
       - name: Install Inno Setup 6
         run: choco install innosetup --no-progress -y
       - run: flutter pub get
-      - name: Build Windows installer
-        run: python windows/build.py
+      - name: Build Windows application
+        run: flutter build windows --release
+      - name: Create Inno Setup installer
+        shell: pwsh
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path -LiteralPath $compiler)) {
+            throw "Inno Setup compiler not found at $compiler"
+          }
+          & $compiler "/DMyAppVersion=$env:RELEASE_VERSION" "/DRootPath=$env:GITHUB_WORKSPACE" windows/build.iss
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup failed with exit code $LASTEXITCODE"
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows

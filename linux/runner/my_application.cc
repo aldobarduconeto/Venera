@@ -27,9 +27,9 @@ static void handle_clipboard_call(FlMethodChannel* channel, FlMethodCall* call, 
     FlValue* width_key = fl_value_new_string("width");
     FlValue* height_key = fl_value_new_string("height");
     FlValue* data_key = fl_value_new_string("data");
-    const auto width_value = fl_value_get_map_value(args, width_key);
-    const auto height_value = fl_value_get_map_value(args, height_key);
-    const auto data_value = fl_value_get_map_value(args, data_key);
+    const auto width_value = fl_value_lookup(args, width_key);
+    const auto height_value = fl_value_lookup(args, height_key);
+    const auto data_value = fl_value_lookup(args, data_key);
     fl_value_unref(width_key);
     fl_value_unref(height_key);
     fl_value_unref(data_key);
