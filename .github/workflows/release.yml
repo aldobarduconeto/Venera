@@ -113,9 +113,13 @@ jobs:
         run: |
           set -euo pipefail
           rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+          rustup set profile minimal
+          rustup toolchain install stable --profile minimal
           for attempt in 1 2 3; do
-            find "$rustup_home/downloads" -type f -name '*.partial' -delete 2>/dev/null || true
-            if rustup target add aarch64-apple-ios; then
+            find "$rustup_home/downloads" -type f -delete 2>/dev/null || true
+            find "$rustup_home/tmp" -mindepth 1 -delete 2>/dev/null || true
+            if rustup target add aarch64-apple-ios --toolchain stable; then
+              rustup target list --installed --toolchain stable | grep -Fx 'aarch64-apple-ios'
               exit 0
             fi
             if [[ "$attempt" -lt 3 ]]; then

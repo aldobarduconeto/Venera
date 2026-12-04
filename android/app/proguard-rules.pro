@@ -5,4 +5,8 @@
 -keep class io.flutter.view.** { *; }
 -keep class io.flutter.embedding.** { *; }
 -keep class io.flutter.embedding.engine.** { *; }
+-keep class com.google.android.play.core.** { *; }
+-keep class com.google.android.play.splitinstall.** { *; }
+-keep class com.google.android.play.splitcompat.** { *; }
+-keep class com.google.android.play.tasks.** { *; }
 -keep class androidx.documentfile.provider.** { *; }
