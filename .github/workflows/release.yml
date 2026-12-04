@@ -109,7 +109,21 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
       - name: Ensure iOS Rust target is installed
-        run: rustup target add aarch64-apple-ios
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+          for attempt in 1 2 3; do
+            find "$rustup_home/downloads" -type f -name '*.partial' -delete 2>/dev/null || true
+            if rustup target add aarch64-apple-ios; then
+              exit 0
+            fi
+            if [[ "$attempt" -lt 3 ]]; then
+              sleep 10
+            fi
+          done
+          echo "Failed to install the aarch64-apple-ios Rust target after 3 attempts." >&2
+          exit 1
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.50.0'

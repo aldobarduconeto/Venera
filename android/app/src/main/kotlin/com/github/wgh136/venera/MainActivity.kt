@@ -6,7 +6,6 @@ import android.content.ContentResolver
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
-import android.net.Proxy
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -227,7 +226,7 @@ class MainActivity : FlutterFragmentActivity() {
         } else {
             val selectedProxy = runCatching {
                 ProxySelector.getDefault()?.select(URI("https://example.com"))
-                    ?.firstOrNull { it.type() != Proxy.Type.DIRECT }
+                    ?.firstOrNull { it.type() != java.net.Proxy.Type.DIRECT }
             }.getOrNull() ?: return "No Proxy"
             selectedProxy.address() as? InetSocketAddress ?: return "No Proxy"
         }
